@@ -1,24 +1,23 @@
 name: cycle
 
-# The scheduled worker: every 10 minutes it ingests radar, gauges and the model runs that
+# The scheduled worker: once an hour it ingests radar, gauges and the model runs that
 # have appeared since the last pass, recomputes the three horizons and publishes the
 # product together with the static site. New radar composites arrive every 5-10 min,
 # AROME every hour (15-min product) and every 3 h, ICON-EU every 3 h, IFS/ENS every 6-12 h;
 # the pipeline only downloads runs it has not seen (state is kept in the Actions cache).
+# Hourly since 2026-11-15 (was every 10 min, self-chained) to stay inside the free Actions minutes.
+# No push trigger: code changes go live with the next hourly run, or `gh workflow run cycle.yml`.
+# GitHub's cron is best-effort; a skipped hour is caught by the watchdog workflow.
 
 on:
   schedule:
-    - cron: "3-59/10 * * * *"
+    - cron: "3 * * * *"
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths: ["web/**", "backend/**", "geo/out/**", "geo/hydro/**", ".github/workflows/cycle.yml"]
 
 permissions:
   contents: write       # forecast archive (release assets)
   pages: write
   id-token: write
-  actions: write        # each run starts the next one (GitHub's cron is best-effort and often skipped)
 
 concurrency:
   group: cycle
@@ -112,7 +111,7 @@ jobs:
         run: rm -rf web/dev
 
       # A new page must never run with a cached older stylesheet or script: stamp them per deploy.
-      # (the unversioned js/ stays so that a cached older page keeps working for its 10 minutes)
+      # (the unversioned js/ stays so that a cached older page keeps working until the next update)
       - name: Version the assets
         if: always() && steps.cycle.outputs.status != 'none' && steps.cycle.outputs.status != ''
         run: |
@@ -128,8 +127,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          [ $(( 10#$(date -u +%H) % 3 )) -eq 0 ] && [ "$(date -u +%M)" -lt 12 ] || { echo "not the archive hour"; exit 0; }
-          name="snapshot-$(date -u +%Y%m%dT%H%M).json.gz"
+          # hour of the run's start (not of this step, which can be minutes later); one name per hour, so an
+          # extra run in the same hour (watchdog, manual) overwrites instead of adding a second file
+          [ $(( 10#$(date -u -d "@$START" +%H) % 3 )) -eq 0 ] || { echo "not the archive hour"; exit 0; }
+          name="snapshot-$(date -u -d "@$START" +%Y%m%dT%H)00.json.gz"
           gzip -9 -c web/data/snapshot.json > "$name"
           gh release view forecast-archive >/dev/null 2>&1 || gh release create forecast-archive --title "Published forecasts, every 3 h" --notes "snapshot.json of the site, gzip; for checking past episodes"
           gh release upload forecast-archive "$name" --clobber
@@ -142,25 +143,6 @@ jobs:
       - id: deploy
         if: always() && steps.cycle.outputs.status != 'none' && steps.cycle.outputs.status != ''
         uses: actions/deploy-pages@v4
-
-      # Self-sustained 10-minute cycle: wait out the interval, then dispatch the next run,
-      # unless another one is already queued (a push or the cron fallback got there first).
-      - name: Next cycle
-        if: always()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          elapsed=$(( $(date +%s) - START ))
-          [ "$elapsed" -lt 540 ] && sleep $(( 540 - elapsed ))
-          # a run stuck in the queue for more than 15 min blocked the chain for 7 h on 2026-10-05: cancel it
-          now=$(date +%s)
-          gh run list --workflow cycle.yml --limit 20 --json status,databaseId,createdAt             --jq '.[] | select((.status=="queued" or .status=="pending" or .status=="waiting" or .status=="requested") and .databaseId != ${{ github.run_id }}) | "\(.databaseId) \(.createdAt)"' |
-          while read id t; do
-            age=$(( now - $(date -d "$t" +%s) ))
-            if [ "$age" -gt 900 ]; then echo "cancel stale $id ($age s)"; gh run cancel "$id" || true; fi
-          done
-          others=$(gh run list --workflow cycle.yml --limit 20 --json status,databaseId,createdAt             --jq "[.[] | select((.status==\"queued\" or .status==\"in_progress\" or .status==\"pending\" or .status==\"waiting\" or .status==\"requested\") and .databaseId != ${{ github.run_id }} and ((now - (.createdAt | fromdate)) < 900))] | length")
-          if [ "$others" = "0" ]; then gh workflow run cycle.yml --ref main; else echo "another run is already waiting"; fi
 
       # the previous snapshot was published instead of a new one: the run is red so that it is seen (and the
       # watchdog workflow reports it), but the site stayed up

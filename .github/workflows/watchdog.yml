@@ -1,15 +1,17 @@
 name: watchdog
 
-# Independent of the update chain: every 15 minutes it looks at the PUBLISHED snapshot, not at the workflow runs.
-# - older than 40 min  -> start an update (unless one is already running), cancelling runs stuck in the queue;
-# - older than 90 min  -> open (or update) a GitHub issue "updates stalled" with the last run results, so that it
+# Independent of the update cycle: once an hour (at :37, half way between two hourly cycles at :03) it looks at
+# the PUBLISHED snapshot, not at the workflow runs. A healthy snapshot is ~35 min old at that moment.
+# - older than 75 min  -> the last hourly run was skipped or failed: start an update (unless one is already
+#                         running), cancelling runs stuck in the queue;
+# - older than 180 min -> open (or update) a GitHub issue "updates stalled" with the last run results, so that it
 #                         reaches the owner by e-mail; the issue is closed by itself when the data is fresh again.
-# The cycle workflow chains itself; this one exists because a chain can break in ways it cannot see
+# It exists because GitHub's cron is best-effort and an update can break in ways the cycle cannot see
 # (27 h without updates on 2026-10-15/16 after a library release crashed every run).
 
 on:
   schedule:
-    - cron: "7,22,37,52 * * * *"
+    - cron: "37 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -39,7 +41,7 @@ jobs:
           echo "generated=$gen" >> "$GITHUB_OUTPUT"
 
       - name: Restart the updates when the data is stale
-        if: steps.age.outputs.age > 40
+        if: steps.age.outputs.age > 75
         run: |
           now=$(date +%s)
           # runs waiting in the queue for more than 15 min are cancelled (one of them blocked the chain for 7 h)
@@ -58,7 +60,7 @@ jobs:
           fi
 
       - name: Report a long stall
-        if: steps.age.outputs.age > 90
+        if: steps.age.outputs.age > 180
         run: |
           existing=$(gh issue list --repo "$REPO" --state open --label stalled --json number --jq '.[0].number // empty')
           runs=$(gh run list --repo "$REPO" --workflow cycle.yml --limit 6 --json conclusion,status,createdAt,url \
@@ -71,13 +73,13 @@ jobs:
           The watchdog has asked for a new run. If this persists, open the newest failed run of the \`cycle\` workflow and read the step \"Production cycle\"."
           gh label create stalled --repo "$REPO" --color B60205 --description "updates stalled" 2>/dev/null || true
           if [ -z "$existing" ]; then
-            gh issue create --repo "$REPO" --label stalled --title "Riuà: updates stalled for more than 90 minutes" --body "$body"
+            gh issue create --repo "$REPO" --label stalled --title "Riuà: updates stalled for more than 3 hours" --body "$body"
           else
             gh issue comment "$existing" --repo "$REPO" --body "$body"
           fi
 
       - name: Close the report when the data is fresh
-        if: steps.age.outputs.age < 30
+        if: steps.age.outputs.age < 75
         run: |
           for n in $(gh issue list --repo "$REPO" --state open --label stalled --json number --jq '.[].number'); do
             gh issue close "$n" --repo "$REPO" --comment "Updates are flowing again (snapshot ${{ steps.age.outputs.generated }})."
